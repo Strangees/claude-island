@@ -39,7 +39,13 @@ To start it at login, copy `build/Claude Island.app` to `/Applications` and add 
 **System Settings → General → Login Items**.
 
 The build is ad-hoc signed, not notarized. That is fine for an app you build yourself. If you
-send the `.app` to someone else, Gatekeeper will block it until they right-click it and choose **Open**.
+send the `.app` to someone else, macOS will block it the first time they open it. To allow it, they
+open it once, then go to **System Settings → Privacy & Security** and click **Open Anyway**. Or they
+can remove the download flag in Terminal:
+
+```bash
+xattr -dr com.apple.quarantine "Claude Island.app"
+```
 
 ### Command-line flags
 
