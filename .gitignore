@@ -1,0 +1,6 @@
+build/
+.DS_Store
+# Snapshots of real data (anything not made with --demo) must never be committed.
+screenshot-live.png
+out.png
+*.log

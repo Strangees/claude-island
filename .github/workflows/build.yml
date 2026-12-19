@@ -1,0 +1,18 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: |
+          ./build.sh 2>&1 | tee build.log
+          if grep -q "warning:" build.log; then echo "::error::Build has warnings"; exit 1; fi
+      - name: Check the hook script
+        run: bash -n install-hooks.sh
