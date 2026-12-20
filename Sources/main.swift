@@ -9,6 +9,7 @@
 
 import AppKit
 import Network
+import Security
 import SwiftUI
 
 // MARK: - Model
@@ -640,6 +641,116 @@ func formatTokens(_ n: Int) -> String {
     }
 }
 
+// MARK: - Claude Code login (Keychain "Claude Code-credentials")
+
+/// The Claude Code account login, as `claude` → /login stores it. The access token lasts a few hours;
+/// when it has run out we renew it the way Claude Code does (refresh-token grant against
+/// platform.claude.com) and write the new tokens back into the same Keychain entry, so `claude`
+/// keeps working with them. Tokens are never logged or written anywhere else.
+enum ClaudeLogin {
+    struct Creds { let token: String; let plan: String?; let tier: String?; let org: String? }
+
+    private static let service = "Claude Code-credentials"
+    private static let tokenURL = URL(string: "https://platform.claude.com/v1/oauth/token")!
+    private static let clientID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e" // Claude Code's public OAuth client
+    private static let lock = NSLock()
+
+    /// A usable login, renewed first if it has expired (or is about to). nil = not signed in.
+    static func current() -> Creds? {
+        lock.lock(); defer { lock.unlock() }
+        guard let all = readAll(), let oauth = all["claudeAiOauth"] as? [String: Any] else { return nil }
+        let expiresAt = (oauth["expiresAt"] as? NSNumber)?.doubleValue ?? 0
+        if expiresAt > 0, expiresAt < (Date().timeIntervalSince1970 + 120) * 1000, let renewed = renewLocked(all) {
+            return renewed
+        }
+        return creds(oauth)
+    }
+
+    /// Renews the login now. With force, even if it doesn't look expired (e.g. after a 401).
+    @discardableResult
+    static func renew(force: Bool = false) -> Creds? {
+        lock.lock(); defer { lock.unlock() }
+        guard let all = readAll() else { return nil }
+        if !force, let oauth = all["claudeAiOauth"] as? [String: Any],
+           ((oauth["expiresAt"] as? NSNumber)?.doubleValue ?? 0) > (Date().timeIntervalSince1970 + 120) * 1000 {
+            return creds(oauth)
+        }
+        return renewLocked(all)
+    }
+
+    static func expiresAt() -> Date? {
+        guard let oauth = readAll()?["claudeAiOauth"] as? [String: Any],
+              let ms = (oauth["expiresAt"] as? NSNumber)?.doubleValue else { return nil }
+        return Date(timeIntervalSince1970: ms / 1000)
+    }
+
+    private static func creds(_ oauth: [String: Any]) -> Creds? {
+        guard let t = oauth["accessToken"] as? String, !t.isEmpty else { return nil }
+        return Creds(token: t, plan: oauth["subscriptionType"] as? String, tier: oauth["rateLimitTier"] as? String,
+                     org: oauth["organizationUuid"] as? String)
+    }
+
+    private static func renewLocked(_ all: [String: Any]) -> Creds? {
+        guard var oauth = all["claudeAiOauth"] as? [String: Any],
+              let refresh = oauth["refreshToken"] as? String, !refresh.isEmpty else { return nil }
+        var req = URLRequest(url: tokenURL)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: [
+            "grant_type": "refresh_token", "refresh_token": refresh, "client_id": clientID,
+        ])
+        req.timeoutInterval = 20
+        let (data, resp, _) = syncRequest(req)
+        guard (resp as? HTTPURLResponse)?.statusCode == 200, let data,
+              let j = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let access = j["access_token"] as? String else {
+            NSLog("ClaudeIsland: login renewal failed (HTTP \((resp as? HTTPURLResponse)?.statusCode ?? 0))")
+            return nil
+        }
+        oauth["accessToken"] = access
+        if let r = j["refresh_token"] as? String { oauth["refreshToken"] = r }
+        if let secs = (j["expires_in"] as? NSNumber)?.doubleValue {
+            oauth["expiresAt"] = Int64((Date().timeIntervalSince1970 + secs) * 1000)
+        }
+        if let scope = j["scope"] as? String { oauth["scopes"] = scope.split(separator: " ").map(String.init) }
+        var updated = all
+        updated["claudeAiOauth"] = oauth
+        guard write(updated) else {
+            NSLog("ClaudeIsland: renewed the login but could not save it to the Keychain")
+            return creds(oauth) // usable for now; `claude` will need /login if the old refresh token was rotated
+        }
+        return creds(oauth)
+    }
+
+    private static func readAll() -> [String: Any]? {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/security")
+        p.arguments = ["find-generic-password", "-s", service, "-w"]
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = FileHandle.nullDevice
+        do { try p.run() } catch { return nil }
+        let data = out.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        guard p.terminationStatus == 0 else { return nil }
+        return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+    }
+
+    private static func write(_ all: [String: Any]) -> Bool {
+        guard let data = try? JSONSerialization.data(withJSONObject: all) else { return false }
+        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service]
+        return SecItemUpdate(query as CFDictionary, [kSecValueData as String: data] as CFDictionary) == errSecSuccess
+    }
+}
+
+func syncRequest(_ req: URLRequest) -> (Data?, URLResponse?, Error?) {
+    var result: (Data?, URLResponse?, Error?) = (nil, nil, nil)
+    let done = DispatchSemaphore(value: 0)
+    URLSession.shared.dataTask(with: req) { d, r, e in result = (d, r, e); done.signal() }.resume()
+    done.wait()
+    return result
+}
+
 // MARK: - Plan limits (Anthropic usage endpoint, same data as /usage)
 
 struct PlanLimit: Equatable, Identifiable {
@@ -710,18 +821,20 @@ final class PlanFetcher: ObservableObject {
     }
 
     private static func load() -> (status: PlanStatus, limits: [PlanLimit], plan: String?) {
-        guard let creds = readCredentials() else { return (.needsLogin, [], nil) }
+        guard let creds = ClaudeLogin.current() else { return (.needsLogin, [], nil) }
         let plan = planName(creds.plan, tier: creds.tier)
-        var req = URLRequest(url: URL(string: "https://api.anthropic.com/api/oauth/usage")!)
-        req.setValue("Bearer \(creds.token)", forHTTPHeaderField: "Authorization")
-        req.setValue("oauth-2025-04-20", forHTTPHeaderField: "anthropic-beta")
-        req.setValue("application/json", forHTTPHeaderField: "Accept")
-        req.timeoutInterval = 15
-
-        var result: (Data?, URLResponse?, Error?)
-        let done = DispatchSemaphore(value: 0)
-        URLSession.shared.dataTask(with: req) { d, r, e in result = (d, r, e); done.signal() }.resume()
-        done.wait()
+        func request(_ token: String) -> (Data?, URLResponse?, Error?) {
+            var req = URLRequest(url: URL(string: "https://api.anthropic.com/api/oauth/usage")!)
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            req.setValue("oauth-2025-04-20", forHTTPHeaderField: "anthropic-beta")
+            req.setValue("application/json", forHTTPHeaderField: "Accept")
+            req.timeoutInterval = 15
+            return syncRequest(req)
+        }
+        var result = request(creds.token)
+        if (result.1 as? HTTPURLResponse)?.statusCode == 401, let renewed = ClaudeLogin.renew(force: true) {
+            result = request(renewed.token)
+        }
 
         if let e = result.2 { return (.failed(e.localizedDescription), [], plan) }
         let code = (result.1 as? HTTPURLResponse)?.statusCode ?? 0
@@ -747,22 +860,6 @@ final class PlanFetcher: ObservableObject {
         return (.ok, limits, plan)
     }
 
-    private static func readCredentials() -> (token: String, plan: String?, tier: String?)? {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/security")
-        p.arguments = ["find-generic-password", "-s", "Claude Code-credentials", "-w"]
-        let out = Pipe()
-        p.standardOutput = out
-        p.standardError = FileHandle.nullDevice
-        do { try p.run() } catch { return nil }
-        let data = out.fileHandleForReading.readDataToEndOfFile()
-        p.waitUntilExit()
-        guard p.terminationStatus == 0,
-              let j = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              let oauth = j["claudeAiOauth"] as? [String: Any],
-              let token = oauth["accessToken"] as? String, !token.isEmpty else { return nil }
-        return (token, oauth["subscriptionType"] as? String, oauth["rateLimitTier"] as? String)
-    }
 }
 
 /// Prefers the reply's `limits` list (named, includes per-model limits such as Fable); falls back to
@@ -1416,6 +1513,13 @@ final class FirstMouseHostingView<Content: View>: NSHostingView<Content> {
 
     func applicationDidFinishLaunching(_ note: Notification) {
         let args = CommandLine.arguments
+        if args.contains("--refresh-login") {
+            let before = ClaudeLogin.expiresAt()
+            let ok = ClaudeLogin.renew(force: true) != nil
+            let after = ClaudeLogin.expiresAt()
+            print("renewed: \(ok); expiry before: \(before.map { "\($0)" } ?? "-"); after: \(after.map { "\($0)" } ?? "-")")
+            exit(ok ? 0 : 1)
+        }
         if let i = args.firstIndex(of: "--snapshot"), i + 1 < args.count {
             snapshot(to: args[i + 1], demo: args.contains("--demo"))
             NSApp.terminate(nil)
