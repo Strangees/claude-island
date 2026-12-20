@@ -76,8 +76,9 @@ Everything is read locally, except the plan limits.
 
 - **Plan limits** come from Anthropic's usage endpoint (the same data as `/usage` in Claude Code). The app uses
   the Claude Code login that Claude Code keeps in your Keychain (`Claude Code-credentials`, written when you run `claude`
-  and `/login`). It checks every 5 minutes and when you open the usage page. The token is held in memory for
-  one request and is never stored, logged or sent anywhere else. If you haven't signed in to Claude Code in a
+  and `/login`). It checks every 5 minutes and when you open the usage page. When the token has expired, the
+  app renews it the way Claude Code does and saves the new token back into that same Keychain entry. Tokens are
+  never logged or sent anywhere but Anthropic. If you haven't signed in to Claude Code in a
   terminal, the limits are left out and the ring shows today's tokens instead.
 
 The first time, macOS may ask whether Claude Island can read the `Claude Code-credentials` Keychain item.
