@@ -14,7 +14,8 @@ A Dynamic Island for the Mac notch that shows your [Claude Code](https://claude.
 - **Expanded (hover):** two pages. Swipe sideways, use the scroll wheel or click the dots to switch.
   - **Sessions:** the most important session and what it is doing right now, plus up to two others.
   - **Usage:** a ring with your plan's limit (the session limit if your plan has one, otherwise the weekly limit for all models; the same % and reset time as `/usage`), today's tokens, other plan limits such as a weekly per-model one, the last 7 days by model, and a bar per day.
-- **Click a session:** opens Claude (desktop app sessions) or copies `cd <dir> && claude --resume <id>` (terminal sessions).
+- **Project threads:** threads in your claude.ai Projects show up as sessions too, labelled with the project name, with their current step and progress (e.g. 3/6).
+- **Click a session:** opens Claude (desktop app sessions and project threads) or copies `cd <dir> && claude --resume <id>` (terminal sessions).
 - **Right-click:** hook status and Quit.
 
 ## Requirements
@@ -61,7 +62,7 @@ xattr -dr com.apple.quarantine "Claude Island.app"
 
 ## Where the data comes from
 
-Everything is read locally, except the plan limits.
+Everything is read locally, except the plan limits and project threads.
 
 - `~/.claude/sessions/<pid>.json`: Claude Code's list of running sessions (status, name, cwd). Read every second.
 - `~/.claude/projects/**/<session>.jsonl`: transcripts. The end of a transcript shows what a session is doing. Token usage is the sum over every reply in the last 8 days: input + cache writes + output, without cache reads. Read incrementally every 15 seconds.
@@ -80,9 +81,13 @@ Everything is read locally, except the plan limits.
   app renews it the way Claude Code does and saves the new token back into that same Keychain entry. Tokens are
   never logged or sent anywhere but Anthropic. If you haven't signed in to Claude Code in a
   terminal, the limits are left out and the ring shows today's tokens instead.
+- **Project threads** run in the cloud, so they come from the same API the Claude app's Threads panel uses:
+  your Projects (`/v1/code/channels`) and each project's threads, read with the same Claude Code login every
+  15 seconds. Threads that need you, have failed, are working or are idle are shown; resolved and archived
+  threads are left out.
 
 The first time, macOS may ask whether Claude Island can read the `Claude Code-credentials` Keychain item.
-Choose **Deny** if you'd rather not, and everything except the plan limits still works.
+Choose **Deny** if you'd rather not, and everything except the plan limits and project threads still works.
 
 ## Uninstall
 

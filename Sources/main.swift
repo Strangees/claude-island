@@ -47,7 +47,10 @@ struct ClaudeSession: Identifiable, Equatable {
     var since: Date
     var entrypoint: String?
     var lastPrompt: String?
-    var project: String { cwd.isEmpty ? "—" : (cwd as NSString).lastPathComponent }
+    /// Set for threads in a claude.ai Project (they run in the cloud, not on this Mac).
+    var projectName: String? = nil
+    var project: String { projectName ?? (cwd.isEmpty ? "—" : (cwd as NSString).lastPathComponent) }
+    var isProjectThread: Bool { projectName != nil }
 }
 
 struct HookState {
@@ -86,6 +89,7 @@ final class SessionStore: ObservableObject {
     private var previous: [String: SessionState] = [:]
     private var timer: Timer?
     private var demo = false
+    private var projectThreads: [ClaudeSession] = []
 
     var activeCount: Int { sessions.filter { $0.state != .idle }.count }
     var top: ClaudeSession? { sessions.first }
@@ -162,10 +166,22 @@ final class SessionStore: ObservableObject {
             out[sid] = s
         }
 
+        // 3. Threads in claude.ai Projects (fetched by ProjectThreadsFetcher).
+        for var t in projectThreads where out[t.id] == nil {
+            if t.state == .done, now.timeIntervalSince(t.since) > 15 * 60 { t.state = .idle }
+            out[t.id] = t
+        }
+
         let sorted = out.values.sorted { a, b in a.state != b.state ? a.state < b.state : a.since > b.since }
 
         previous = Dictionary(uniqueKeysWithValues: sorted.map { ($0.id, $0.state) })
         if sorted != sessions { sessions = sorted }
+    }
+
+    func setProjectThreads(_ threads: [ClaudeSession]) {
+        guard !demo, threads != projectThreads else { return }
+        projectThreads = threads
+        refresh()
     }
 
     private func merge(_ s: inout ClaudeSession, hook h: HookState, registryAt: Date) {
@@ -281,6 +297,9 @@ final class SessionStore: ObservableObject {
             ClaudeSession(id: "c", name: "Flaky login test", cwd: "/Users/me/code/web-app", branch: nil,
                           state: .done, activity: "Fixed the race in the session check and added a regression test.", since: now.addingTimeInterval(-300),
                           entrypoint: nil, lastPrompt: nil),
+            ClaudeSession(id: "d", name: "Merge open PRs", cwd: "", branch: nil,
+                          state: .working, activity: "CI on PR 87, then merge · 3/6", since: now.addingTimeInterval(-540),
+                          entrypoint: "project-thread", lastPrompt: "merge them", projectName: "signage"),
         ]
     }
 }
@@ -749,6 +768,102 @@ func syncRequest(_ req: URLRequest) -> (Data?, URLResponse?, Error?) {
     URLSession.shared.dataTask(with: req) { d, r, e in result = (d, r, e); done.signal() }.resume()
     done.wait()
     return result
+}
+
+// MARK: - Project threads (claude.ai Projects, run in the cloud)
+
+/// Threads in your claude.ai Projects, read with the Claude Code login: the projects list
+/// (/v1/code/channels, as `claude`'s /send-to-project uses it) and each project's threads, grouped by
+/// status like the Threads panel in the Claude app. Resolved and archived threads are left out.
+final class ProjectThreadsFetcher {
+    private let queue = DispatchQueue(label: "claude-island.project-threads")
+    private var timer: Timer?
+    private var busy = false
+    var onUpdate: (([ClaudeSession]) -> Void)?
+
+    func start() {
+        fetch()
+        timer = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in self?.fetch() }
+    }
+
+    private func fetch() {
+        guard !busy else { return }
+        busy = true
+        queue.async { [weak self] in
+            let threads = Self.load()
+            DispatchQueue.main.async {
+                self?.busy = false
+                if let threads { self?.onUpdate?(threads) } // nil = couldn't read; keep what we have
+            }
+        }
+    }
+
+    private static func get(_ path: String, token: String) -> (Int, Any?) {
+        var req = URLRequest(url: URL(string: "https://api.anthropic.com" + path)!)
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        req.setValue("ccr-byoc-2025-07-29", forHTTPHeaderField: "anthropic-beta")
+        req.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.timeoutInterval = 15
+        let (data, resp, _) = syncRequest(req)
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        return (code, data.flatMap { try? JSONSerialization.jsonObject(with: $0) })
+    }
+
+    static func load() -> [ClaudeSession]? {
+        guard var token = ClaudeLogin.current()?.token else { return nil }
+        var (code, body) = get("/v1/code/channels?scope=all", token: token)
+        if code == 401, let renewed = ClaudeLogin.renew(force: true) {
+            token = renewed.token
+            (code, body) = get("/v1/code/channels?scope=all", token: token)
+        }
+        guard code == 200, let projects = (body as? [String: Any])?["data"] as? [[String: Any]] else { return nil }
+
+        var out: [ClaudeSession] = []
+        for p in projects where (p["archived_at"] as? String) == nil && (p["disabled_at"] as? String) == nil {
+            guard let id = p["id"] as? String else { continue }
+            let name = p["name"] as? String ?? "Project"
+            let (c, b) = get("/v1/code/channels/\(id)/threads", token: token)
+            guard c == 200, let sections = (b as? [String: Any])?["sections"] as? [[String: Any]] else { return nil }
+            for section in sections {
+                let status = section["status"] as? String ?? ""
+                let state: SessionState
+                switch status {
+                case "needs_input", "failed": state = .attention
+                case "working": state = .working
+                case "idle": state = .done
+                default: continue // resolved, archived
+                }
+                for t in section["data"] as? [[String: Any]] ?? [] {
+                    if let s = thread(t, state: state, status: status, project: name) { out.append(s) }
+                }
+            }
+        }
+        return out
+    }
+
+    private static func thread(_ t: [String: Any], state: SessionState, status: String, project: String) -> ClaudeSession? {
+        guard let id = t["id"] as? String else { return nil }
+        let bound = (t["bound_sessions"] as? [[String: Any]])?.first
+        let body = (t["body"] as? String).map(oneLine)
+        let title = (bound?["title"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? body ?? "Thread"
+        let step = bound?["current_step"] as? String
+        let done = Int("\(bound?["steps_completed"] ?? "")"), total = Int("\(bound?["steps_total"] ?? "")")
+        let progress = (done != nil && (total ?? 0) > 0) ? "\(done!)/\(total!)" : nil
+
+        var activity: String
+        switch status {
+        case "failed": activity = "Failed" + (step.map { " · \($0)" } ?? "")
+        case "needs_input": activity = step ?? "Waiting for your answer"
+        case "working": activity = step ?? "Working…"
+        default: activity = "Ready"
+        }
+        if status != "idle", let progress { activity += " · \(progress)" }
+
+        let since = [t["last_reply_at"], t["created_at"]].compactMap { ($0 as? String).flatMap(parseISO) }.first ?? Date()
+        return ClaudeSession(id: id, name: title, cwd: "", branch: nil, state: state, activity: activity, since: since,
+                             entrypoint: "project-thread", lastPrompt: body, projectName: project)
+    }
 }
 
 // MARK: - Plan limits (Anthropic usage endpoint, same data as /usage)
@@ -1290,7 +1405,8 @@ struct SessionRow: View {
                     Elapsed(since: session.since, prefix: nil)
                         .font(.system(size: 10, weight: .medium, design: .rounded)).foregroundStyle(.white.opacity(0.4))
                 }
-                Text(session.activity).font(.system(size: 10.5)).foregroundStyle(.white.opacity(0.5)).lineLimit(1)
+                Text(session.isProjectThread ? "\(session.project) · \(session.activity)" : session.activity)
+                    .font(.system(size: 10.5)).foregroundStyle(.white.opacity(0.5)).lineLimit(1)
             }
         }
         .padding(.horizontal, 9).padding(.vertical, 6)
@@ -1305,7 +1421,7 @@ struct PromptView: View {
         VStack(alignment: .leading, spacing: 4) {
             Text("YOUR LAST PROMPT").font(.system(size: 9.5, weight: .bold)).tracking(0.6).foregroundStyle(.white.opacity(0.35))
             Text(session.lastPrompt ?? "—").font(.system(size: 12.5)).foregroundStyle(.white.opacity(0.85)).lineLimit(3)
-            Text(session.entrypoint == "claude-desktop" ? "Click to open Claude" : "Click to copy the resume command")
+            Text(session.entrypoint == "claude-desktop" || session.isProjectThread ? "Click to open Claude" : "Click to copy the resume command")
                 .font(.system(size: 10)).foregroundStyle(.white.opacity(0.3)).padding(.top, 1)
         }
         .padding(10)
@@ -1499,6 +1615,7 @@ final class FirstMouseHostingView<Content: View>: NSHostingView<Content> {
 
 @MainActor final class AppDelegate: NSObject, NSApplicationDelegate {
     let store = SessionStore()
+    let threads = ProjectThreadsFetcher()
     let ui = IslandUI()
     let server = HookServer()
     let usage = UsageScanner()
@@ -1548,7 +1665,11 @@ final class FirstMouseHostingView<Content: View>: NSHostingView<Content> {
         server.onEvent = { [weak self] in self?.store.handleHook($0) }
         server.start()
         store.start(demo: args.contains("--demo"))
-        if args.contains("--demo") { usage.loadDemo(); plan.loadDemo() } else { usage.start(); plan.start() }
+        if args.contains("--demo") { usage.loadDemo(); plan.loadDemo() } else {
+            usage.start(); plan.start()
+            threads.onUpdate = { [weak self] in self?.store.setProjectThreads($0) }
+            threads.start()
+        }
 
         // Two-finger swipe (or scroll wheel) over the open island flips pages.
         NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] e in
@@ -1601,7 +1722,7 @@ final class FirstMouseHostingView<Content: View>: NSHostingView<Content> {
     }
 
     func open(_ s: ClaudeSession) {
-        if s.entrypoint == "claude-desktop",
+        if s.entrypoint == "claude-desktop" || s.isProjectThread,
            let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.anthropic.claudefordesktop") {
             NSWorkspace.shared.openApplication(at: app, configuration: NSWorkspace.OpenConfiguration())
             return
@@ -1616,7 +1737,10 @@ final class FirstMouseHostingView<Content: View>: NSHostingView<Content> {
     /// Renders the expanded and collapsed island to a PNG (used to check the design without the notch).
     func snapshot(to path: String, demo: Bool) {
         store.start(demo: demo)
-        if demo { usage.loadDemo(); plan.loadDemo() } else { usage.computeNow(); plan.fetchNow() }
+        if demo { usage.loadDemo(); plan.loadDemo() } else {
+            usage.computeNow(); plan.fetchNow()
+            if let t = ProjectThreadsFetcher.load() { store.setProjectThreads(t) }
+        }
         ui.notchW = 200; ui.notchH = 32
         func render(_ expanded: Bool, _ page: IslandPage = .sessions) -> NSImage? {
             ui.forceExpanded = expanded
